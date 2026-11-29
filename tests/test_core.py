@@ -211,6 +211,14 @@ def test_icon_utils_cc_photo_protection_and_floodfill() -> None:
     trimmed_box = strip_text_edges_on_box(stub_canvas.astype(np.float32), {"x1": 18, "y1": 20, "x2": 102, "y2": 92, "prompt": "cc_icon"})
     assert trimmed_box["y1"] >= 28, f"Expected protruding arrow stub to be trimmed, got {trimmed_box}"
 
+    # Vertically stacked 32px pill + neutral down-arrow + 68px graphic must split into 2 boxes (NEVER glue arrow inside!)
+    vstack = np.full((260, 500, 3), 255, dtype=np.uint8)
+    vstack[30:62, 185:255] = [40, 150, 140]   # 32px-tall colored pill
+    vstack[62:88, 218:222] = [60, 60, 60]     # 4px-wide neutral connecting vertical arrow
+    vstack[88:156, 170:270] = [70, 120, 100]  # 68px-tall graphic below
+    vboxes = detect_cc_frame_stripped(Image.fromarray(vstack, mode="RGB"))
+    assert len(vboxes) == 2, f"Expected 32px pill and 68px graphic to split across vertical arrow, got {vboxes}"
+
     # 3. Strip open C-border + grazed bottom caption while keeping closed 4-sided frame untouched
     closed_frame = np.full((64, 84, 3), 255, dtype=np.uint8)
     closed_frame[:3, :] = 20

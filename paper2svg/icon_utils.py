@@ -409,7 +409,7 @@ def _split_cc_box_by_projection(
             if len(xs) >= 30:
                 nb = (x0 + int(xs.min()), y0 + a + int(ys.min()), x0 + int(xs.max()) + 1, y0 + a + int(ys.max()) + 1)
                 return _split_cc_box_by_projection(fg_full, arr_rgb, nb, min_dim=min_dim)
-        elif len(kept_h) >= 2 and all((b - a) >= 44 for a, b in kept_h):
+        elif len(kept_h) >= 2 and all((b - a) >= min_dim for a, b in kept_h):
             out_h: list[tuple[int, int, int, int]] = []
             for a, b in kept_h:
                 ys, xs = np.where(fg_full[y0 + a : y0 + b, x0:x1])
