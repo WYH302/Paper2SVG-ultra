@@ -260,7 +260,7 @@ def _get_label_font(box_width: int, box_height: int) -> ImageFont.FreeTypeFont |
     return ImageFont.load_default()
 
 
-def calculate_overlap_ratio(box1: dict[str, Any], box2: dict[str, Any]) -> float:
+def calculate_overlap_ratio(box1: dict[str, Any], box2: dict[str, Any], *, use_iou: bool = False) -> float:
     x1 = max(box1["x1"], box2["x1"])
     y1 = max(box1["y1"], box2["y1"])
     x2 = min(box1["x2"], box2["x2"])
@@ -272,10 +272,18 @@ def calculate_overlap_ratio(box1: dict[str, Any], box2: dict[str, Any]) -> float
     a2 = (box2["x2"] - box2["x1"]) * (box2["y2"] - box2["y1"])
     if a1 <= 0 or a2 <= 0:
         return 0.0
+    if use_iou:
+        union = a1 + a2 - inter
+        return inter / float(max(1, union))
     return inter / float(min(a1, a2))
 
 
-def merge_overlapping_boxes(boxes: list[dict[str, Any]], overlap_threshold: float = 0.80) -> list[dict[str, Any]]:
+def merge_overlapping_boxes(
+    boxes: list[dict[str, Any]],
+    overlap_threshold: float = 0.80,
+    *,
+    use_iou: bool = False,
+) -> list[dict[str, Any]]:
     """Iteratively merge overlapping detected boxes and assign canonical `<AF>01`..`<AF>NN` labels."""
     if not boxes:
         return []
@@ -289,7 +297,7 @@ def merge_overlapping_boxes(boxes: list[dict[str, Any]], overlap_threshold: floa
                 if merged:
                     break
                 for j in range(i + 1, n):
-                    if calculate_overlap_ratio(working[i], working[j]) >= overlap_threshold:
+                    if calculate_overlap_ratio(working[i], working[j], use_iou=use_iou) >= overlap_threshold:
                         b1, b2 = working[i], working[j]
                         best = b1 if float(b1.get("score", 0.0)) >= float(b2.get("score", 0.0)) else b2
                         nb = {
@@ -508,14 +516,46 @@ def _run_sam3_roboflow(
     return detected
 
 
+def _dedup_contained_boxes(boxes: list[dict[str, Any]], contain_threshold: float = 0.80) -> list[dict[str, Any]]:
+    """After semantic filtering, drop smaller boxes that are >=80% contained inside a larger kept box
+    (the outer kept photo/panel already contains those pixels, avoiding nested gray placeholders in `samed.png`).
+    """
+    if len(boxes) <= 1:
+        return boxes
+    ordered = sorted(
+        boxes,
+        key=lambda b: (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    for cand in ordered:
+        c_area = max(1, (cand["x2"] - cand["x1"]) * (cand["y2"] - cand["y1"]))
+        is_inner_dup = False
+        for outer in kept:
+            ix1 = max(cand["x1"], outer["x1"])
+            iy1 = max(cand["y1"], outer["y1"])
+            ix2 = min(cand["x2"], outer["x2"])
+            iy2 = min(cand["y2"], outer["y2"])
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                if (inter / float(c_area)) >= contain_threshold:
+                    is_inner_dup = True
+                    break
+        if not is_inner_dup:
+            kept.append(cand)
+    return merge_overlapping_boxes(kept, overlap_threshold=0.55, use_iou=True)
+
+
 def vlm_filter_strict_icons(
     client: Any,
     figure_path: Path,
     candidates: list[dict[str, Any]],
     output_dir: Path,
+    *,
+    on_progress: Optional[Callable[[str], None]] = None,
 ) -> list[dict[str, Any]]:
-    """Fast 10s low-effort multimodal filter that keeps ONLY pure non-text visual icons/photos/3D graphics
-    and drops every text card, arrow, or half-clipped fragment.
+    """Fast low-effort multimodal filter that keeps photorealistic assets, textures, 3D visuals, and standalone icons
+    while dropping pure UI text cards, headers, equations, and arrow stubs.
     """
     if not candidates:
         return []
@@ -555,25 +595,48 @@ CORE RULE: SVG vectors are great for text boxes, equations, flat diagrams, and a
 
 **STRICTLY DROP**:
 - Pure **UI text cards, flowchart boxes, module headers, bullet lists, standalone equations, or text-only pills** (boxes whose interior is mainly flat solid background + text/math, NOT a photograph/texture/icon).
-- Plain arrow lines, frame borders, or plain flat colored rectangles/1D bars.
+- Plain arrow lines, **arrow stubs/branches**, frame borders, or plain flat colored rectangles/1D bars.
 - Boxes that slice off half of a photo or icon.
 
 Return ONLY a compact JSON object like: {{"keep_ids": [2, 3, 6]}}"""
 
-    raw = client.generate_multimodal(
-        [prompt, "Image 1 (clean):", figure_path, "Image 2 (red candidates):", cand_preview],
-        max_output_tokens=4000,
-        reasoning_effort="low",
-    )
-    m = re.search(r"\{[^{}]*keep_ids[^{}]*\}", raw, re.DOTALL) or re.search(r"\{[\s\S]*\}", raw)
-    if not m:
-        return candidates
-    try:
-        keep_set = {int(i) for i in json.loads(m.group(0)).get("keep_ids", [])}
-    except Exception:
-        return candidates
+    keep_set: Optional[set[int]] = None
+    for attempt in range(2):
+        raw = client.generate_multimodal(
+            [prompt, "Image 1 (clean):", figure_path, "Image 2 (red candidates):", cand_preview],
+            max_output_tokens=12000,
+            reasoning_effort="low",
+        )
+        m = re.search(r"\{[^{}]*keep_ids[^{}]*\}", raw, re.DOTALL) or re.search(r"\{[\s\S]*\}", raw)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+                if isinstance(parsed.get("keep_ids"), list):
+                    keep_set = {int(i) for i in parsed["keep_ids"]}
+                    break
+            except Exception:
+                pass
+        arr_m = re.search(r"keep_ids[\"']?\s*[:=]\s*\[([^\]]*)\]", raw, re.IGNORECASE)
+        if arr_m:
+            nums = [int(x) for x in re.findall(r"\d+", arr_m.group(1))]
+            keep_set = set(nums)
+            break
+
+    if keep_set is None:
+        if on_progress:
+            on_progress("Step 2: VLM filter response empty/unparseable; falling back to verified photo/texture & GD boxes.")
+        kept = [
+            b
+            for b in candidates
+            if b.get("bg_mode") == "opaque_rect" or str(b.get("prompt", "")).startswith("gd:")
+        ]
+        return _dedup_contained_boxes(kept or candidates)
+
     kept = [b for b in candidates if (b["id"] + 1) in keep_set]
-    return merge_overlapping_boxes(kept, overlap_threshold=0.72)
+    deduped = _dedup_contained_boxes(kept)
+    if on_progress:
+        on_progress(f"Step 2: VLM filter kept {len(deduped)}/{len(candidates)} visual asset(s) after containment dedup.")
+    return deduped
 
 
 def segment_icons_autofigure(
@@ -645,14 +708,46 @@ def segment_icons_autofigure(
         and ((b["x2"] - b["x1"]) * (b["y2"] - b["y1"])) / canvas_area <= 0.45
     ]
 
-    merged = merge_overlapping_boxes(filtered, overlap_threshold=0.60 if needs_vlm_filter else merge_threshold)
+    # Use IoU (NOT IoMin!) before VLM filtering so giant bogus container frames NEVER swallow small crisp icons/3D cubes inside them!
+    merged = merge_overlapping_boxes(
+        filtered,
+        overlap_threshold=0.55 if needs_vlm_filter else merge_threshold,
+        use_iou=needs_vlm_filter,
+    )
     stripped = [strip_text_edges_on_box(arr, b) for b in merged]
-    valid_boxes = merge_overlapping_boxes(stripped, overlap_threshold=0.65 if needs_vlm_filter else merge_threshold)
+    # Protect full rectangular portrait frames: if `gd:face`/`gd:person` sits >=85% inside an `opaque_rect` photo box
+    # of <=2.5x area (e.g. a square portrait photo including hair/shoulders), drop the tight inner face-only crop!
+    if needs_vlm_filter and len(stripped) > 1:
+        pruned: list[dict[str, Any]] = []
+        for idx_a, ba in enumerate(stripped):
+            p_a = str(ba.get("prompt", "")).lower()
+            drop_a = False
+            if any(k in p_a for k in ("face", "person")):
+                area_a = max(1, (ba["x2"] - ba["x1"]) * (ba["y2"] - ba["y1"]))
+                for idx_b, bb in enumerate(stripped):
+                    if idx_b == idx_a or bb.get("bg_mode") != "opaque_rect":
+                        continue
+                    area_b = max(1, (bb["x2"] - bb["x1"]) * (bb["y2"] - bb["y1"]))
+                    if area_b <= area_a * 1.05 or area_b > area_a * 2.5:
+                        continue
+                    ix1, iy1 = max(ba["x1"], bb["x1"]), max(ba["y1"], bb["y1"])
+                    ix2, iy2 = min(ba["x2"], bb["x2"]), min(ba["y2"], bb["y2"])
+                    if ix2 > ix1 and iy2 > iy1 and ((ix2 - ix1) * (iy2 - iy1)) / float(area_a) >= 0.85:
+                        drop_a = True
+                        break
+            if not drop_a:
+                pruned.append(ba)
+        stripped = pruned
+    valid_boxes = merge_overlapping_boxes(
+        stripped,
+        overlap_threshold=0.60 if needs_vlm_filter else merge_threshold,
+        use_iou=needs_vlm_filter,
+    )
 
     if needs_vlm_filter and valid_boxes and client is not None:
         if on_progress:
             on_progress(f"Step 2: VLM semantic icon filter auditing {len(valid_boxes)} candidate box(es)...")
-        valid_boxes = vlm_filter_strict_icons(client, figure_path, valid_boxes, output_dir)
+        valid_boxes = vlm_filter_strict_icons(client, figure_path, valid_boxes, output_dir, on_progress=on_progress)
 
     samed_path = draw_samed_placeholder_image(fig_img, valid_boxes, output_dir / "samed.png")
     boxlib_data = {
@@ -860,12 +955,13 @@ def generate_autofigure_svg_template(
 
 CRITICAL ENGINEERING RULES:
 1. Exact 1:1 dimensions: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">`.
-2. **CLEAN ARROWS & MARKERS (NEVER GIANT PYRAMIDS OR MISSING HEADS!)**:
+2. **CLEAN ARROWS, EXACT TOPOLOGY & COLOR-GRID FIDELITY (ZERO BROKEN ARROWS OR WRONG COLORS!)**:
    - EVERY `<marker>` MUST include `markerUnits="userSpaceOnUse"` with crisp `markerWidth="10" markerHeight="10"` (NEVER omit `markerUnits`, or thick strokes explode into giant black pyramids!). Use a matching colored `<marker>` for colored arrows.
+   - **EXACT ARROW TOPOLOGY**: Trace EVERY arrow cleanly from its exact source box/trunk edge to its exact target box edge — ZERO floating disconnected segments, ZERO broken fan-out/fan-in trunks (draw the shared vertical/horizontal bus line connecting source stem to ALL branches!), ZERO dropped dashed feedback loops or zoom-in guide lines!
    - Use **ONE `<path>` per independent arrow** — NEVER pack multiple arrows into `<path d="M... M... M..." marker-end="..."/>` (SVG only draws `marker-end` on the very last subpath!).
    - Multi-segment bent/orthogonal arrows MUST be ONE single `<path d="M... L... L..." fill="none" marker-end="url(#...)"/>` — NEVER split a bend into separate `<line marker-end="..."/>` segments (which puts stray arrowheads on corners!).
    - Thick block arrows: use a proper **7-point symmetric closed `<polygon>`**. NEVER write `M...h...l...v...z` in one short `<path>`!
-   - Preserve EVERY small visual sub-graphic from Image 1 (colored cohort bars, dot timelines, `+`/`-` badges) — never drop small visual elements.
+   - **EXACT COLOR & GEOMETRY OF SMALL GRIDS / STRIPS / 3D CUBES**: Match Image 1's EXACT colors, cell counts, horizontal vs vertical orientation, and 3D isometric depth on every small feature bar, grid, heatmap, cube, or `+`/`-` badge — NEVER replace horizontal multi-color strips with vertical monochrome rectangles or 3D gridded cubes with flat 2D boxes!
 3. **FIT ALL TEXT INSIDE ITS BOX**: Match Image 1's font-family (serif vs sans, default `{font_family}`), weights, and compact font-sizes so EVERY label fits cleanly inside its enclosing `<rect>` with >= 6px horizontal margin.
 4. **CLEAN SUBSCRIPTS**: Reset baseline after every `<tspan dy="4">` via `<tspan dy="-4">`.
 5. **NO TOP TITLE OR BOTTOM BOASTING BANNERS**: NEVER add a top paper-title / "Figure 1: ..." header bar or a bottom marketing/claims/results slogan strip. If Image 1 has a standalone top title banner or bottom slogan/boasting bar unconnected to the architecture arrows, OMIT it cleanly (keep only architectural panels and compact symbol/color legends).
@@ -889,12 +985,13 @@ CRITICAL ENGINEERING RULES:
 </g>
 ```
    **ZERO DUPLICATE ARTWORK BEHIND PLACEHOLDERS**: Never draw icons, 3D cubes, or lines behind any `<g id="AF..">` box.
-3. **CLEAN ARROWS & MARKERS (NEVER GIANT PYRAMIDS OR MISSING HEADS!)**:
+3. **CLEAN ARROWS, EXACT TOPOLOGY & COLOR-GRID FIDELITY (ZERO BROKEN ARROWS OR WRONG COLORS!)**:
    - EVERY `<marker>` MUST include `markerUnits="userSpaceOnUse"` with crisp `markerWidth="10" markerHeight="10"` (NEVER omit `markerUnits`, or thick strokes explode into giant black pyramids!). Use a matching colored `<marker>` for colored arrows.
+   - **EXACT ARROW TOPOLOGY**: Trace EVERY arrow cleanly from its exact source box/trunk edge to its exact target box edge — ZERO floating disconnected segments, ZERO broken fan-out/fan-in trunks (draw the shared vertical/horizontal bus line connecting source stem to ALL branches!), ZERO dropped dashed feedback loops or zoom-in guide lines!
    - Use **ONE `<path>` per independent arrow** — NEVER pack multiple arrows into `<path d="M... M... M..." marker-end="..."/>` (SVG only draws `marker-end` on the very last subpath!).
    - Multi-segment bent/orthogonal arrows MUST be ONE single `<path d="M... L... L..." fill="none" marker-end="url(#...)"/>` — NEVER split a bend into separate `<line marker-end="..."/>` segments (which puts stray arrowheads on corners!).
    - Thick block arrows: ALWAYS draw a proper **7-point symmetric closed `<polygon>`** (top shaft -> head base -> wing -> tip -> opposite wing -> head base -> bottom shaft). **NEVER combine a shaft + head + `z` in one short `<path d="M...h...l...v...z"/>`!**
-   - Preserve EVERY small visual sub-graphic from Image 1 (colored cohort bars, dot timelines, `+`/`-` badges) — never drop small visual elements.
+   - **EXACT COLOR & GEOMETRY OF SMALL GRIDS / STRIPS / 3D CUBES**: Match Image 1's EXACT colors, cell counts, horizontal vs vertical orientation, and 3D isometric depth on every small feature bar, grid, heatmap, cube, or `+`/`-` badge — NEVER replace horizontal multi-color strips with vertical monochrome rectangles or 3D gridded cubes with flat 2D boxes!
 4. **FIT ALL TEXT INSIDE ITS BOX**: Match Image 1's font-family (serif vs sans, fallback `{font_family}`), weights, and compact font-sizes so EVERY label fits cleanly INSIDE its enclosing `<rect>` with >= 6px horizontal margin and ZERO overlap against any `<g id="AF..">` placeholder!
 5. **CLEAN SUBSCRIPTS**: Reset baseline after every `<tspan dy="4">` via `<tspan dy="-4">`. Escape XML entities strictly (`&amp;`, `&lt;`, `&gt;`).
 6. **NO TOP TITLE OR BOTTOM BOASTING BANNERS**: NEVER add a top paper-title / "Figure 1: ..." header bar or a bottom marketing/claims/results slogan strip. If Image 1 has a standalone top title banner or bottom slogan/boasting bar unconnected to the architecture arrows, OMIT it cleanly (keep only architectural panels and compact symbol/color legends).
@@ -905,7 +1002,7 @@ EXACT PLACEHOLDER COORDINATES ({len(boxes)} boxes):
 Output ONLY valid SVG starting with `<svg` and ending with `</svg>`. NO markdown fences, NO commentary."""
 
     base_eff = getattr(getattr(client, "settings", None), "reasoning_effort", "medium")
-    svg_eff = resolve_stage_effort(base_eff, "medium")
+    svg_eff = resolve_stage_effort(base_eff, "high")
     raw = client.generate_multimodal(
         [
             prompt,
@@ -935,6 +1032,25 @@ Output ONLY valid SVG starting with `<svg` and ending with `</svg>`. NO markdown
 # ============================================================================
 # Step 4.6: Template Alignment Optimization (Windows Zero-DLL `resvg-py`)
 # ============================================================================
+
+
+def _count_non_af_svg_elements(svg_code: str) -> tuple[int, int]:
+    """Count non-placeholder `<text>` elements and vector path/line/polygon/polyline elements (anti-lobotomy guard)."""
+    text_matches = re.findall(r"<text\b[^>]*>[\s\S]*?</text>", svg_code, re.IGNORECASE)
+    real_texts = sum(1 for t in text_matches if not re.search(r"(?:&lt;AF&gt;|<AF>)\d+", t, re.IGNORECASE))
+    vectors = len(re.findall(r"<(?:path|line|polyline|polygon)\b", svg_code, re.IGNORECASE))
+    return real_texts, vectors
+
+
+def _check_svg_structural_preservation(before_svg: str, after_svg: str) -> str:
+    """Return a non-empty reject reason if a refinement pass wiped out a large fraction of texts or arrows."""
+    b_txt, b_vec = _count_non_af_svg_elements(before_svg)
+    a_txt, a_vec = _count_non_af_svg_elements(after_svg)
+    if b_txt >= 5 and a_txt < int(b_txt * 0.70):
+        return f"Refinement dropped too many <text> nodes ({b_txt} -> {a_txt})."
+    if b_vec >= 5 and a_vec < int(b_vec * 0.55):
+        return f"Refinement dropped too many vector paths/arrows ({b_vec} -> {a_vec})."
+    return ""
 
 
 def _count_af_placeholders(svg_code: str, boxes: list[dict[str, Any]]) -> tuple[int, list[str]]:
@@ -985,9 +1101,9 @@ def optimize_autofigure_template(
         )
         opt_prompt = f"""You are an expert SVG alignment optimizer (AutoFigure-Edit).
 Compare Image 3 (current SVG rendered as PNG) against Image 1 (`figure.png`, target) and Image 2 (`samed.png`, icon placeholders).
-Fix EVERY position/alignment/style mismatch across 8 checks:
-- POSITION: (1) Icon `<AF>` alignment, (2) Text placement with zero overlaps/clipping, (3) Arrow endpoints & exact direction (`UP`/`DOWN`/`LEFT`/`RIGHT`), (4) Borders & dividers.
-- STYLE: (5) Placeholder proportions, (6) Font family/sizes/weights matching Image 1, (7) Clean arrows (NEVER collapsed `M...h...l...v...z` wedges!), (8) Panel fills & stroke widths.
+Fix EVERY position/alignment/arrow/color mismatch across 8 checks:
+- POSITION & TOPOLOGY: (1) Icon `<AF>` alignment, (2) Text placement with zero overlaps/clipping, (3) **EXACT arrow connectivity & topology** (every arrow starts flush at its source box/trunk and ends cleanly at its target; restore ANY missing fan-out trunk, dashed feedback loop, or zoom guide line; remove floating stubs!), (4) Borders & dividers.
+- STYLE & COLOR GRIDS: (5) Placeholder proportions, (6) Font family/sizes/weights matching Image 1, (7) Clean arrows (NEVER collapsed `M...h...l...v...z` wedges, NEVER multi-`M` packed arrows, ALWAYS `markerUnits="userSpaceOnUse"`!), (8) **EXACT fill colors, orientation, cell counts, and 3D depth of every small vector grid / color strip / 3D cube / panel**.
 - NEVER add or re-insert a top paper-title / "Figure 1: ..." banner or bottom boasting/metrics/slogan bar (keep only architectural panels and compact symbol/color legends).
 {placeholder_rule}
 
@@ -1033,8 +1149,11 @@ Output ONLY valid SVG starting with `<svg` and ending with `</svg>`. NO markdown
                 reject_reason = f"Invalid XML: {errs[:2]}"
             else:
                 _, missing = _count_af_placeholders(candidate, boxes)
+                struct_err = _check_svg_structural_preservation(current_svg, candidate)
                 if boxes and len(missing) > max(0, int(len(boxes) * 0.2)):
                     reject_reason = f"Dropped too many <AF> placeholders ({missing})."
+                elif struct_err:
+                    reject_reason = struct_err
                 else:
                     current_svg, _ = postprocess_svg_deterministic(candidate)
                     accepted = True
@@ -1074,7 +1193,11 @@ def replace_icons_in_svg(
     icon_infos: list[dict[str, Any]],
     figure_size: tuple[int, int],
 ) -> tuple[str, int]:
-    """Deterministically replace `<g id="AF01">...</g>` placeholders with transparent base64 `<image>` tags."""
+    """Deterministically replace `<g id="AF01">...</g>` placeholders with transparent base64 `<image>` tags.
+
+    Uses spatial + text-label verification so an LLM off-by-one `id="AF03"` mismatch on `<text>&lt;AF&gt;04</text>`
+    can NEVER scramble or stretch the wrong icon across the wrong box!
+    """
     if not icon_infos:
         return template_svg, 0
 
@@ -1087,9 +1210,71 @@ def replace_icons_in_svg(
     clip_defs: list[str] = []
     replaced_count = 0
 
+    # Pre-index every placeholder `<g>` block in the template SVG with its `id`, inner `<AF>NN` text label, and rect bbox
+    placeholders: list[dict[str, Any]] = []
+    for g_m in re.finditer(r"<g\b[^>]*>[\s\S]*?</g>", svg_content, re.IGNORECASE):
+        g_block = g_m.group(0)
+        head = g_block.split(">", 1)[0]
+        id_m = re.search(r'\bid=["\']?(AF\d+)["\']?', head, re.IGNORECASE)
+        txt_m = re.search(r"(?:&lt;AF&gt;|<AF>)(\d+)", g_block, re.IGNORECASE)
+        if not id_m and not txt_m:
+            continue
+        rect_m = re.search(r"<rect\b[^>]*>", g_block, re.IGNORECASE)
+        if not rect_m:
+            continue
+        r_tag = rect_m.group(0)
+        xm = re.search(r'\bx=["\']?([\d.-]+)', r_tag)
+        ym = re.search(r'\by=["\']?([\d.-]+)', r_tag)
+        wm = re.search(r'\bwidth=["\']?([\d.]+)', r_tag)
+        hm = re.search(r'\bheight=["\']?([\d.]+)', r_tag)
+        if not (xm and ym and wm and hm):
+            continue
+        tx, ty = 0.0, 0.0
+        t_match = re.search(r'transform=["\'][^"\']*translate\s*\(\s*([\d.-]+)[\s,]+([\d.-]+)\s*\)', head, re.IGNORECASE)
+        if t_match:
+            tx, ty = float(t_match.group(1)), float(t_match.group(2))
+        rx = float(xm.group(1)) + tx
+        ry = float(ym.group(1)) + ty
+        rw = float(wm.group(1))
+        rh = float(hm.group(1))
+        placeholders.append(
+            {
+                "g_block": g_block,
+                "id_clean": id_m.group(1).upper() if id_m else "",
+                "txt_clean": f"AF{int(txt_m.group(1)):02d}" if txt_m else "",
+                "rx": rx,
+                "ry": ry,
+                "rw": rw,
+                "rh": rh,
+                "used": False,
+            }
+        )
+
+    def _bbox_iou(ax: float, ay: float, aw: float, ah: float, bx: float, by: float, bw: float, bh: float) -> float:
+        ix1 = max(ax, bx)
+        iy1 = max(ay, by)
+        ix2 = min(ax + aw, bx + bw)
+        iy2 = min(ay + ah, by + bh)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return 0.0
+        inter = (ix2 - ix1) * (iy2 - iy1)
+        union = aw * ah + bw * bh - inter
+        return inter / max(1.0, union)
+
+    def _spatially_sane(ph: dict[str, Any], ex: float, ey: float, ew: float, eh: float) -> bool:
+        if ph["rw"] <= 2.0 or ph["rh"] <= 2.0 or ew <= 2.0 or eh <= 2.0:
+            return False
+        cx1, cy1 = ph["rx"] + ph["rw"] * 0.5, ph["ry"] + ph["rh"] * 0.5
+        cx2, cy2 = ex + ew * 0.5, ey + eh * 0.5
+        dist = ((cx1 - cx2) ** 2 + (cy1 - cy2) ** 2) ** 0.5
+        max_dist = max(180.0, 0.75 * max(ew, eh, ph["rw"], ph["rh"]))
+        w_ratio = ph["rw"] / ew
+        h_ratio = ph["rh"] / eh
+        return dist <= max_dist and 0.30 <= w_ratio <= 3.3 and 0.30 <= h_ratio <= 3.3
+
     for info in icon_infos:
         label = info.get("label", "")
-        label_clean = info.get("label_clean") or label.replace("<", "").replace(">", "")
+        label_clean = (info.get("label_clean") or label.replace("<", "").replace(">", "")).upper()
         nobg_path = Path(info["nobg_path"])
         if not nobg_path.is_file():
             continue
@@ -1112,63 +1297,49 @@ def replace_icons_in_svg(
                 f'href="{data_uri}"{clip_attr} preserveAspectRatio="xMidYMid meet"/>'
             )
 
-        dx_trim = (info["x1"] - info.get("orig_x1", info["x1"])) * scale_x
-        dy_trim = (info["y1"] - info.get("orig_y1", info["y1"])) * scale_y
-        trim_w_ratio = info["width"] / float(max(1, info.get("orig_width", info["width"])))
-        trim_h_ratio = info["height"] / float(max(1, info.get("orig_height", info["height"])))
+        orig_x1 = float(info.get("orig_x1", info["x1"]))
+        orig_y1 = float(info.get("orig_y1", info["y1"]))
+        orig_w = float(max(1, info.get("orig_width", info["width"])))
+        orig_h = float(max(1, info.get("orig_height", info["height"])))
+        exp_x, exp_y, exp_w, exp_h = orig_x1 * scale_x, orig_y1 * scale_y, orig_w * scale_x, orig_h * scale_y
+
+        dx_trim = (info["x1"] - orig_x1) * scale_x
+        dy_trim = (info["y1"] - orig_y1) * scale_y
+        trim_w_ratio = info["width"] / orig_w
+        trim_h_ratio = info["height"] / orig_h
+
+        # Priority 1: inner `<text>&lt;AF&gt;NN</text>` exact match + spatial sanity (beats misnumbered `id`!)
+        matched_ph: Optional[dict[str, Any]] = None
+        for ph in placeholders:
+            if not ph["used"] and ph["txt_clean"] == label_clean and _spatially_sane(ph, exp_x, exp_y, exp_w, exp_h):
+                matched_ph = ph
+                break
+        # Priority 2: `id="AFNN"` exact match + spatial sanity
+        if matched_ph is None:
+            for ph in placeholders:
+                if not ph["used"] and ph["id_clean"] == label_clean and _spatially_sane(ph, exp_x, exp_y, exp_w, exp_h):
+                    matched_ph = ph
+                    break
+        # Priority 3: highest spatial IoU unmatched placeholder (>= 0.40)
+        if matched_ph is None:
+            best_iou = 0.40
+            for ph in placeholders:
+                if ph["used"]:
+                    continue
+                iou = _bbox_iou(ph["rx"], ph["ry"], ph["rw"], ph["rh"], exp_x, exp_y, exp_w, exp_h)
+                if iou > best_iou:
+                    best_iou = iou
+                    matched_ph = ph
 
         replaced = False
-        g_pattern = rf'<g[^>]*\bid=["\']?{re.escape(label_clean)}["\']?[^>]*>[\s\S]*?</g>'
-        g_match = re.search(g_pattern, svg_content, re.IGNORECASE)
-        if g_match:
-            g_block = g_match.group(0)
-            tx, ty = 0.0, 0.0
-            t_match = re.search(
-                r'transform=["\'][^"\']*translate\s*\(\s*([\d.-]+)[\s,]+([\d.-]+)\s*\)',
-                g_block.split(">", 1)[0],
-                re.IGNORECASE,
-            )
-            if t_match:
-                tx, ty = float(t_match.group(1)), float(t_match.group(2))
-            rect_m = re.search(r"<rect\b[^>]*>", g_block, re.IGNORECASE)
-            if rect_m:
-                r_tag = rect_m.group(0)
-                xm = re.search(r'\bx=["\']?([\d.-]+)', r_tag)
-                ym = re.search(r'\by=["\']?([\d.-]+)', r_tag)
-                wm = re.search(r'\bwidth=["\']?([\d.]+)', r_tag)
-                hm = re.search(r'\bheight=["\']?([\d.]+)', r_tag)
-                if xm and ym and wm and hm:
-                    rx = float(xm.group(1)) + tx + dx_trim
-                    ry = float(ym.group(1)) + ty + dy_trim
-                    rw = float(wm.group(1)) * trim_w_ratio
-                    rh = float(hm.group(1)) * trim_h_ratio
-                    svg_content = svg_content.replace(g_block, _make_image_tag(rx, ry, rw, rh), 1)
-                    replaced = True
-
-        if not replaced and label:
-            for tp in (
-                rf"<text[^>]*>[^<]*{re.escape(label)}[^<]*</text>",
-                rf"<text[^>]*>[^<]*&lt;AF&gt;{re.escape(label_clean[2:])}[^<]*</text>",
-            ):
-                tm = re.search(tp, svg_content, re.IGNORECASE)
-                if tm:
-                    before = svg_content[: tm.start()]
-                    rects = list(re.finditer(r"<rect[^>]*/?\s*>", before, re.IGNORECASE))
-                    if rects:
-                        r_tag = rects[-1].group(0)
-                        xm = re.search(r'\bx=["\']?([\d.-]+)', r_tag)
-                        ym = re.search(r'\by=["\']?([\d.-]+)', r_tag)
-                        wm = re.search(r'\bwidth=["\']?([\d.]+)', r_tag)
-                        hm = re.search(r'\bheight=["\']?([\d.]+)', r_tag)
-                        if xm and ym and wm and hm:
-                            rx = float(xm.group(1)) + dx_trim
-                            ry = float(ym.group(1)) + dy_trim
-                            rw = float(wm.group(1)) * trim_w_ratio
-                            rh = float(hm.group(1)) * trim_h_ratio
-                            svg_content = svg_content.replace(tm.group(0), "", 1)
-                            svg_content = svg_content.replace(r_tag, _make_image_tag(rx, ry, rw, rh), 1)
-                            replaced = True
-                            break
+        if matched_ph is not None and matched_ph["g_block"] in svg_content:
+            matched_ph["used"] = True
+            rx = matched_ph["rx"] + dx_trim
+            ry = matched_ph["ry"] + dy_trim
+            rw = matched_ph["rw"] * trim_w_ratio
+            rh = matched_ph["rh"] * trim_h_ratio
+            svg_content = svg_content.replace(matched_ph["g_block"], _make_image_tag(rx, ry, rw, rh), 1)
+            replaced = True
 
         if not replaced:
             rx, ry = info["x1"] * scale_x, info["y1"] * scale_y
@@ -1176,6 +1347,12 @@ def replace_icons_in_svg(
             svg_content = svg_content.replace("</svg>", f"  {_make_image_tag(rx, ry, rw, rh)}\n</svg>", 1)
 
         replaced_count += 1
+
+    # Remove any remaining unmatched gray `<AF>` placeholder boxes so no orphan gray box leaks into `final.svg`
+    for ph in placeholders:
+        if not ph["used"] and ph["g_block"] in svg_content:
+            if re.search(r"(?:&lt;AF&gt;|<AF>)\d+", ph["g_block"], re.IGNORECASE):
+                svg_content = svg_content.replace(ph["g_block"], "", 1)
 
     if clip_defs:
         defs_chunk = "\n".join(clip_defs)
@@ -1246,7 +1423,7 @@ def polish_final_svg_after_icon_swap(
     polish_prompt = f"""You are a Principal Scientific SVG Finisher performing 1 surgical post-swap visual audit (`viewBox="0 0 {w} {h}"`).
 Compare **Image 2 (`final_pre_polish.png`)** against **Image 1 (`figure.png`, target)** and fix ONLY real visual discrepancies:
 1. Delete any ghost vector artwork peeking out behind `<image href="__B64_IMG_...__"/>` or double/overlapping text.
-2. Fix any misaligned arrow endpoints, missing small icons/arrows, or text touching a nearby icon/border.
+2. **Fix EVERY arrow & color-grid discrepancy against Image 1**: reconnect any floating/broken arrow or missing fan-out trunk/dashed feedback loop, fix any wrong arrowhead direction/size, and match the EXACT colors, orientation, cell count, and 3D faces of every small vector color bar, grid, or cube.
 3. Keep ALL {len(b64_map)} `href="__B64_IMG_...__"` tokens intact!
 4. NEVER write collapsed wedge arrow paths `M...h...l...v...z`, and NEVER add or re-insert a top paper-title banner or bottom boasting/metrics/slogan strip.
 
@@ -1292,6 +1469,10 @@ Output ONLY valid SVG starting with `<svg` and ending with `</svg>`. NO markdown
     rehydrated, missing = _rehydrate_base64_images(candidate, b64_map)
     if missing:
         return hydrated_svg, {"round": "post_swap_polish", "renderer": renderer, "accepted": False, "reject_reason": f"Dropped {len(missing)} icon(s)."}
+
+    struct_err = _check_svg_structural_preservation(hydrated_svg, rehydrated)
+    if struct_err:
+        return hydrated_svg, {"round": "post_swap_polish", "renderer": renderer, "accepted": False, "reject_reason": struct_err}
 
     return rehydrated, {"round": "post_swap_polish", "renderer": renderer, "accepted": True, "reject_reason": ""}
 

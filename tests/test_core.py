@@ -15,6 +15,7 @@ from PIL import Image
 import run as cli_run
 from paper2svg import __version__
 from paper2svg.autofigure_engine import (
+    _check_svg_structural_preservation,
     draw_samed_placeholder_image,
     merge_overlapping_boxes,
     replace_icons_in_svg,
@@ -305,6 +306,17 @@ def test_autofigure_swap_1to1_encoding_and_backends() -> None:
     )
     assert len(merged) == 2 and merged[0]["label"] == "<AF>01" and merged[1]["label"] == "<AF>02"
 
+    # IoU mode must NOT swallow a small crisp 3D cube inside a giant container frame
+    kept_nested = merge_overlapping_boxes(
+        [
+            {"x1": 100, "y1": 100, "x2": 500, "y2": 500, "score": 0.85, "prompt": "cc_icon"},
+            {"x1": 180, "y1": 220, "x2": 230, "y2": 290, "score": 0.72, "prompt": "gd:cube"},
+        ],
+        overlap_threshold=0.55,
+        use_iou=True,
+    )
+    assert len(kept_nested) == 2
+
     # 1:1 native pixel encoding up to 4096px
     wide = Image.new("RGB", (2162, 445), (255, 255, 255))
     uri = encode_image_to_data_url(wide)
@@ -354,6 +366,28 @@ def test_autofigure_swap_1to1_encoding_and_backends() -> None:
             figure_size=(800, 400),
         )
         assert cnt == 1 and 'id="icon_AF01"' in swapped and 'x="100.0" y="50.0"' in swapped
+
+        # Regression test: misnumbered `id="AF03"` on `<text>&lt;AF&gt;04</text>` must NOT scramble or stretch icons!
+        misnum_tmpl = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1900 820" width="1900" height="820">
+          <g id="AF03"><rect x="18" y="134" width="302" height="215" fill="#808080"/><text x="169" y="241">&lt;AF&gt;04</text></g>
+        </svg>"""
+        swapped_m, cnt_m = replace_icons_in_svg(
+            misnum_tmpl,
+            [
+                {"id": 2, "label": "<AF>03", "label_clean": "AF03", "x1": 990, "y1": 75, "width": 32, "height": 32, "orig_x1": 990, "orig_y1": 75, "orig_width": 32, "orig_height": 32, "bg_mode": "remove_bg", "rounded_rx": 0, "nobg_path": str(icon_png)},
+                {"id": 3, "label": "<AF>04", "label_clean": "AF04", "x1": 18, "y1": 134, "width": 302, "height": 215, "orig_x1": 18, "orig_y1": 134, "orig_width": 302, "orig_height": 215, "bg_mode": "opaque_rect", "rounded_rx": 4, "nobg_path": str(icon_png)},
+            ],
+            figure_size=(1900, 820),
+        )
+        assert cnt_m == 2
+        assert 'id="icon_AF04" x="18.0" y="134.0" width="302.0" height="215.0"' in swapped_m
+        assert 'id="icon_AF03" x="990.0" y="75.0" width="32.0" height="32.0"' in swapped_m
+
+        # Anti-lobotomy guard must reject refinement passes that wipe out <text> or <path> elements!
+        rich_svg = "<svg>" + "".join(f"<text x='{i}' y='10'>lbl{i}</text>" for i in range(10)) + "".join(f"<path d='M0 {i}h10'/>" for i in range(8)) + "</svg>"
+        empty_svg = "<svg><image x='0' y='0' width='10' height='10' href='x'/></svg>"
+        assert _check_svg_structural_preservation(rich_svg, empty_svg) != ""
+        assert _check_svg_structural_preservation(rich_svg, rich_svg) == ""
 
         out_full = td_path / "final.png"
         out_2col = td_path / "print_2col.png"
