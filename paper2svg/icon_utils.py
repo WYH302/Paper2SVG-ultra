@@ -19,13 +19,38 @@ from PIL import Image, ImageFilter
 
 
 def looks_like_opaque_photo_tile(crop_img: Image.Image) -> bool:
-    """Detect whether a cropped tile is a rectangular photograph, blurred face, satellite patch,
-    noise texture, heatmap, or checkerboard/matrix mask (MUST stay opaque — NEVER let BiRefNet/RMBG
-    chew away studio portrait backdrops or punch holes through DMD checkerboards!).
+    """Detect whether a cropped tile is a rectangular photograph, blurred face, marble/stone slab,
+    satellite patch, noise texture, heatmap, or checkerboard/matrix mask (MUST stay opaque — NEVER let
+    BiRefNet/RMBG chew away studio portrait backdrops or punch holes through DMD checkerboards!).
+
+    Explicitly rejects rounded UI text pills / gradient buttons (e.g. `O`, `T_1`, `T_2`, `T_3`, `DXF Compiler`,
+    `CNS-FR`) whose 4 outer corners are uniform bright canvas and whose interior has low color richness (`ucol < 220`).
     """
-    rgb = np.asarray(crop_img.convert("RGB"), dtype=np.float32)
+    trimmed, _ = trim_outer_white_padding_for_photo(crop_img)
+    rgb = np.asarray(trimmed.convert("RGB"), dtype=np.float32)
     h, w, _ = rgb.shape
     if h < 16 or w < 16:
+        return False
+
+    lum_full = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    sat_full = np.max(rgb, axis=2) - np.min(rgb, axis=2)
+    q_full = (rgb // 12.0).astype(np.int32)
+    ucol_full = int(len(np.unique(q_full[:, :, 0] * 1024 + q_full[:, :, 1] * 32 + q_full[:, :, 2])))
+
+    # 0. Reject rounded UI gradient pills / buttons on uniform light canvas (4 uniform bright outer corners + low color richness)
+    cs = max(2, min(5, min(h, w) // 8))
+    c_patches = [rgb[:cs, :cs], rgb[:cs, -cs:], rgb[-cs:, :cs], rgb[-cs:, -cs:]]
+    c_meds = [np.median(cp.reshape(-1, 3), axis=0) for cp in c_patches]
+    c_lums = [float(0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2]) for m in c_meds]
+    c_spread = float(max(np.linalg.norm(c_meds[i] - c_meds[j]) for i in range(4) for j in range(i + 1, 4)))
+    gx_full = float(np.mean(np.abs(np.diff(lum_full, axis=1)) > 15.0))
+    gy_full = float(np.mean(np.abs(np.diff(lum_full, axis=0)) > 15.0))
+    grad_full = gx_full + gy_full
+    sat_med = float(np.median(sat_full))
+    dark_black = float(np.mean(lum_full < 80.0))
+    is_binary_or_noise = (sat_med < 22.0) and ((dark_black >= 0.25 and grad_full >= 0.40) or grad_full >= 0.68)
+
+    if min(c_lums) >= 228.0 and c_spread <= 24.0 and ucol_full < 220 and not is_binary_or_noise:
         return False
 
     # Sample an INSET ring (skipping 2-4px of accidental outer canvas margin from CC/GD padding!)
@@ -33,8 +58,8 @@ def looks_like_opaque_photo_tile(crop_img: Image.Image) -> bool:
     inner = rgb[ins : max(ins + 4, h - ins), ins : max(ins + 4, w - ins)]
     ih, iw, _ = inner.shape
 
-    # 1. Continuous-tone photographic richness check (catches studio portraits with light cream/beige backdrops,
-    #    blurred faces, satellite imagery, and spectrograms even if outer 2px border touched white canvas!)
+    # 1. Continuous-tone photographic richness check (catches studio portraits, marble slabs, blurred faces,
+    #    satellite imagery, and spectrograms even if outer 2px border touched light canvas!)
     lum_in = 0.299 * inner[:, :, 0] + 0.587 * inner[:, :, 1] + 0.114 * inner[:, :, 2]
     sat_in = np.max(inner, axis=2) - np.min(inner, axis=2)
     non_white = float(np.mean((lum_in < 238.0) | (sat_in > 16.0)))
@@ -343,7 +368,12 @@ def _split_cc_box_by_projection(
             sub = fg_full[y0:y1, x0:x1]
 
     row_counts = np.sum(sub, axis=1)
-    is_hgap = row_counts <= max(1, int(bw * 0.015))
+    sub_rgb_h = arr_rgb[y0:y1, x0:x1]
+    sub_sat_h = np.max(sub_rgb_h, axis=2) - np.min(sub_rgb_h, axis=2)
+    row_chromatic = np.sum(sub & (sub_sat_h > 24.0), axis=1)
+    # Treat thin neutral-gray vertical connecting arrow shafts (<=16px wide, <=2 chromatic px) as horizontal split gaps
+    # so vertically stacked nodes (e.g. `T_1 pill -> Core Panels`) NEVER glue together with arrows baked inside!
+    is_hgap = (row_counts <= max(1, int(bw * 0.015))) | ((row_counts <= 16) & (row_chromatic <= 2))
     hsegs: list[tuple[int, int]] = []
     in_s, s0 = False, 0
     for r in range(bh):
@@ -496,12 +526,44 @@ def detect_cc_frame_stripped(img: Image.Image) -> list[dict[str, Any]]:
     return out
 
 
+def _trim_protruding_arrow_stubs(arr: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int, int]:
+    """Trim narrow neutral-gray arrow tips/stems (<=16px wide) protruding from the outer 14px of a crop box
+    so cropped assets NEVER bake in adjacent arrowheads that would collide with Step 4 SVG arrows!
+    """
+    bh, bw = y2 - y1, x2 - x1
+    if bh < 36 or bw < 36:
+        return x1, y1, x2, y2
+    patch = arr[y1:y2, x1:x2]
+    border = np.concatenate([patch[0, :, :], patch[-1, :, :], patch[:, 0, :], patch[:, -1, :]], axis=0)
+    bg_col = np.median(border, axis=0)
+    fg = np.linalg.norm(patch - bg_col, axis=2) > 22.0
+    sat = np.max(patch, axis=2) - np.min(patch, axis=2)
+    # Trim top/bottom protruding narrow neutral-gray arrow shafts/tips
+    row_cnt = np.sum(fg, axis=1)
+    row_chr = np.sum(fg & (sat > 24.0), axis=1)
+    max_stub_w = min(18, int(bw * 0.24))
+    max_trim = min(14, bh // 4)
+    t_cut = 0
+    while t_cut < max_trim and row_cnt[t_cut] <= max_stub_w and row_chr[t_cut] <= 2:
+        t_cut += 1
+    b_cut = 0
+    while b_cut < max_trim and row_cnt[bh - 1 - b_cut] <= max_stub_w and row_chr[bh - 1 - b_cut] <= 2:
+        b_cut += 1
+    # Only apply trim if the remaining main body is substantially wider than the trimmed stub
+    if t_cut > 0 and float(np.median(row_cnt[t_cut : min(bh, t_cut + 12)])) < max(max_stub_w * 1.8, bw * 0.45):
+        t_cut = 0
+    if b_cut > 0 and float(np.median(row_cnt[max(0, bh - b_cut - 12) : bh - b_cut])) < max(max_stub_w * 1.8, bw * 0.45):
+        b_cut = 0
+    return x1, y1 + t_cut, x2, y2 - b_cut
+
+
 def strip_text_edges_on_box(arr: np.ndarray, box: dict[str, Any]) -> dict[str, Any]:
-    """Classify opaque photo tile vs transparent icon and strip pure-black caption lines along box edges."""
+    """Classify opaque photo tile vs transparent icon and strip protruding arrow stubs & edge caption lines."""
     h, w, _ = arr.shape
     x1, y1, x2, y2 = max(0, int(box["x1"])), max(0, int(box["y1"])), min(w, int(box["x2"])), min(h, int(box["y2"]))
     if x2 - x1 < 8 or y2 - y1 < 8:
         return {**box, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "bg_mode": "remove_bg", "rounded_rx": 0}
+    x1, y1, x2, y2 = _trim_protruding_arrow_stubs(arr, x1, y1, x2, y2)
     patch = arr[y1:y2, x1:x2]
     prompt_low = str(box.get("prompt", "")).lower()
     crop_pil = Image.fromarray(np.clip(patch, 0, 255).astype(np.uint8), mode="RGB")

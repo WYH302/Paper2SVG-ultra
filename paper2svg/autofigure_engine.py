@@ -582,30 +582,22 @@ def vlm_filter_strict_icons(
     cand_preview = output_dir / "samed_candidates.png"
     Image.alpha_composite(rgba, overlay).convert("RGB").save(cand_preview, format="PNG")
 
-    prompt = f"""You are a semantic raster-asset selector for AutoFigure-Edit (converting a raster paper figure into an editable hybrid SVG).
+    prompt = f"""Semantic raster-asset selector for AutoFigure-Edit.
 Image 1 is the clean figure. Image 2 shows {len(candidates)} numbered red candidate boxes (#1..#{len(candidates)}).
 
-CORE RULE: SVG vectors are great for text boxes, equations, flat diagrams, and arrows — but SVG **CANNOT** draw photorealistic images, natural textures, real photographs, blurred image progressions, or detailed 3D/scientific visuals!
+KEEP ONLY boxes covering visual graphics that SVG code CANNOT draw cleanly:
+- KEEP: photorealistic images & textures (human faces sharp or blurred, marble/stone/wood/material slabs, hardware, microscopy, satellite), 3D renders/cubes/prisms/racks/cars/LiDAR, heatmaps/matrices, checkerboard/noise masks, complex contour illustrations, and standalone pictorial icons — KEEP a real photo/slab/texture EVEN IF it has small corner tags (`C1..C6`, `A+`) or short labels (`Ω_gold`, `H_1`, `M=64`) overlaid on top.
+- STRICTLY DROP: ALL UI text pills/buttons/badges (e.g. `O`, `T1`, `T2`, `T3`, `DXF Compiler`, `CNS-FR`, `4-Corner Route`, legend badges), flowchart text boxes, section headers, equations, arrow stubs, or boxes slicing half an icon. If two boxes overlap on the same visual, keep ONLY the cleaner one.
 
-**KEEP (HIGHEST PRIORITY)**:
-1. **Photorealistic images & natural textures**: human faces (sharp OR blurred progression outputs), natural materials (marble/stone slabs, wood, hardware, chips, microscopy, medical/satellite images), 3D racks/cars/LiDAR/point clouds, heatmaps, covariance/spatial matrices, noise/checkerboard masks, complex charts/waveforms.
-   - **CRITICAL**: KEEP a photorealistic image / natural texture / slab / photo box **EVEN IF it has small overlaid badges, corner tags (`C1..C6`, `A+`), axis ticks (`x(m), y(m)`), or short labels (`Ω_gold`, `H_1`, `M=64`) on top of or touching it!** Losing a real photo forces SVG to fake it with ugly cartoon patterns.
-2. **Standalone visual icons & 3D graphics**: robots, documents, shields, calendars, gears, databases, satellites, microchips, 3D cubes/prisms, circular symbols, magnifying glasses, logos.
-   - If two candidate boxes overlap on the same visual asset (one tight around the photo/icon, one overly loose swallowing neighboring text cards), KEEP ONLY the tighter box!
-
-**STRICTLY DROP**:
-- Pure **UI text cards, flowchart boxes, module headers, bullet lists, standalone equations, or text-only pills** (boxes whose interior is mainly flat solid background + text/math, NOT a photograph/texture/icon).
-- Plain arrow lines, **arrow stubs/branches**, frame borders, or plain flat colored rectangles/1D bars.
-- Boxes that slice off half of a photo or icon.
-
-Return ONLY a compact JSON object like: {{"keep_ids": [2, 3, 6]}}"""
+Return ONLY valid compact JSON: {{"keep_ids": [2, 3, 6]}}"""
 
     keep_set: Optional[set[int]] = None
     for attempt in range(2):
+        eff = "low" if attempt == 0 else "none"
         raw = client.generate_multimodal(
             [prompt, "Image 1 (clean):", figure_path, "Image 2 (red candidates):", cand_preview],
             max_output_tokens=12000,
-            reasoning_effort="low",
+            reasoning_effort=eff,
         )
         m = re.search(r"\{[^{}]*keep_ids[^{}]*\}", raw, re.DOTALL) or re.search(r"\{[\s\S]*\}", raw)
         if m:
@@ -957,7 +949,7 @@ CRITICAL ENGINEERING RULES:
 1. Exact 1:1 dimensions: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">`.
 2. **CLEAN ARROWS, EXACT TOPOLOGY & COLOR-GRID FIDELITY (ZERO BROKEN ARROWS OR WRONG COLORS!)**:
    - EVERY `<marker>` MUST include `markerUnits="userSpaceOnUse"` with crisp `markerWidth="10" markerHeight="10"` (NEVER omit `markerUnits`, or thick strokes explode into giant black pyramids!). Use a matching colored `<marker>` for colored arrows.
-   - **EXACT ARROW TOPOLOGY**: Trace EVERY arrow cleanly from its exact source box/trunk edge to its exact target box edge — ZERO floating disconnected segments, ZERO broken fan-out/fan-in trunks (draw the shared vertical/horizontal bus line connecting source stem to ALL branches!), ZERO dropped dashed feedback loops or zoom-in guide lines!
+   - **EXACT ARROW TOPOLOGY**: Trace EVERY arrow cleanly from its exact source box/trunk edge to its exact target box edge — ZERO floating disconnected segments, ZERO broken fan-out/fan-in trunks (draw the shared vertical/horizontal bus line connecting source stem to ALL branches with NO arrowhead at the T-junction!), ZERO unnecessary Z-step jogs when a child sits directly under a parent, and ZERO dropped dashed feedback loops or zoom-in guide lines!
    - Use **ONE `<path>` per independent arrow** — NEVER pack multiple arrows into `<path d="M... M... M..." marker-end="..."/>` (SVG only draws `marker-end` on the very last subpath!).
    - Multi-segment bent/orthogonal arrows MUST be ONE single `<path d="M... L... L..." fill="none" marker-end="url(#...)"/>` — NEVER split a bend into separate `<line marker-end="..."/>` segments (which puts stray arrowheads on corners!).
    - Thick block arrows: use a proper **7-point symmetric closed `<polygon>`**. NEVER write `M...h...l...v...z` in one short `<path>`!
@@ -987,7 +979,7 @@ CRITICAL ENGINEERING RULES:
    **ZERO DUPLICATE ARTWORK BEHIND PLACEHOLDERS**: Never draw icons, 3D cubes, or lines behind any `<g id="AF..">` box.
 3. **CLEAN ARROWS, EXACT TOPOLOGY & COLOR-GRID FIDELITY (ZERO BROKEN ARROWS OR WRONG COLORS!)**:
    - EVERY `<marker>` MUST include `markerUnits="userSpaceOnUse"` with crisp `markerWidth="10" markerHeight="10"` (NEVER omit `markerUnits`, or thick strokes explode into giant black pyramids!). Use a matching colored `<marker>` for colored arrows.
-   - **EXACT ARROW TOPOLOGY**: Trace EVERY arrow cleanly from its exact source box/trunk edge to its exact target box edge — ZERO floating disconnected segments, ZERO broken fan-out/fan-in trunks (draw the shared vertical/horizontal bus line connecting source stem to ALL branches!), ZERO dropped dashed feedback loops or zoom-in guide lines!
+   - **EXACT ARROW TOPOLOGY**: Trace EVERY arrow cleanly from its exact source box/trunk edge to its exact target box edge — ZERO floating disconnected segments, ZERO broken fan-out/fan-in trunks (draw the shared vertical/horizontal bus line connecting source stem to ALL branches with NO arrowhead at the T-junction!), ZERO unnecessary Z-step jogs when a child sits directly under a parent, and ZERO dropped dashed feedback loops or zoom-in guide lines!
    - Use **ONE `<path>` per independent arrow** — NEVER pack multiple arrows into `<path d="M... M... M..." marker-end="..."/>` (SVG only draws `marker-end` on the very last subpath!).
    - Multi-segment bent/orthogonal arrows MUST be ONE single `<path d="M... L... L..." fill="none" marker-end="url(#...)"/>` — NEVER split a bend into separate `<line marker-end="..."/>` segments (which puts stray arrowheads on corners!).
    - Thick block arrows: ALWAYS draw a proper **7-point symmetric closed `<polygon>`** (top shaft -> head base -> wing -> tip -> opposite wing -> head base -> bottom shaft). **NEVER combine a shaft + head + `z` in one short `<path d="M...h...l...v...z"/>`!**

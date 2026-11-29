@@ -192,12 +192,24 @@ def test_icon_utils_cc_photo_protection_and_floodfill() -> None:
     assert cleaned.width <= 94 and cleaned.height <= 74
     assert c_arr[c_arr.shape[0] // 2, c_arr.shape[1] // 2, 3] == 255
 
-    # 2. Opaque photo tile protection vs white-bg icon
+    # 2. Opaque photo tile protection vs white-bg icon & rounded UI gradient pill
     rng = np.random.default_rng(42)
     photo_tile = Image.fromarray(rng.integers(20, 180, size=(80, 80, 3), dtype=np.uint8), mode="RGB")
     icon_tile = Image.new("RGB", (80, 80), (255, 255, 255))
+    # Rounded blue gradient pill on warm cream canvas (must NEVER be misclassified as opaque photo!)
+    pill = np.full((52, 80, 3), [250, 245, 236], dtype=np.uint8)
+    for yy in range(10, 42):
+        pill[yy, 10:70] = [int(80 + (yy - 10) * 2), int(120 + (yy - 10) * 2), 230]
     assert looks_like_opaque_photo_tile(photo_tile) is True
     assert looks_like_opaque_photo_tile(icon_tile) is False
+    assert looks_like_opaque_photo_tile(Image.fromarray(pill, mode="RGB")) is False
+
+    # Protruding top arrow stub must be trimmed cleanly before saving box coordinates
+    stub_canvas = np.full((120, 120, 3), 250, dtype=np.uint8)
+    stub_canvas[20:30, 58:62] = 60  # 4px-wide neutral arrow stub above main body
+    stub_canvas[30:90, 20:100] = [60, 140, 110]
+    trimmed_box = strip_text_edges_on_box(stub_canvas.astype(np.float32), {"x1": 18, "y1": 20, "x2": 102, "y2": 92, "prompt": "cc_icon"})
+    assert trimmed_box["y1"] >= 28, f"Expected protruding arrow stub to be trimmed, got {trimmed_box}"
 
     # 3. Strip open C-border + grazed bottom caption while keeping closed 4-sided frame untouched
     closed_frame = np.full((64, 84, 3), 255, dtype=np.uint8)
@@ -265,6 +277,19 @@ def test_deterministic_svg_postprocess_arrows_autofit_siblings_and_images() -> N
     assert mk_stats["math_fonts_fixed"] >= 1
     assert mk_stats["texts_autofit"] >= 1
     assert 'd="M100 50h25"' in mk_fixed and 'd="M200 50h25"' in mk_fixed and 'd="M300 50h25"' in mk_fixed
+
+    # 3b. Buried `<image>` z-order rescue + duplicate ghost `<text>` removal inside opaque `<image>`
+    buried_svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400">
+      <image id="icon_AF04" x="100" y="100" width="200" height="120" clip-path="url(#clip_AF04)" href="data:image/png;base64,AAAA"/>
+      <rect x="80" y="80" width="260" height="180" rx="16" fill="#f8eafa" opacity="0.9"/>
+      <text x="210" y="96" text-anchor="middle" font-size="16">Dry-Lay Output</text>
+      <text x="180" y="150" text-anchor="middle" font-size="16">Ghost Inside Opaque</text>
+    </svg>"""
+    raised_svg, r_stats = postprocess_svg_deterministic(buried_svg)
+    assert r_stats["images_raised"] == 1
+    assert r_stats["ghost_texts_removed"] == 1
+    assert "Ghost Inside Opaque" not in raised_svg and "Dry-Lay Output" in raised_svg
+    assert raised_svg.index('fill="#f8eafa"') < raised_svg.index('id="icon_AF04"') < raised_svg.index("Dry-Lay Output")
     assert 'markerUnits="userSpaceOnUse"' in mk_fixed
     assert 'id="arrow_f29377"' in mk_fixed
     assert 'marker-end="none"' in mk_fixed

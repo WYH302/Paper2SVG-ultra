@@ -790,14 +790,162 @@ def fix_math_font_fallbacks(svg_code: str) -> tuple[str, int]:
     return out, fixes
 
 
+def fix_buried_images_z_order(svg_code: str) -> tuple[str, int]:
+    """Ensure no embedded `<image>` is accidentally buried underneath an enclosing opaque/semi-opaque
+    background card `<rect>` painted later in document order (e.g. LLM placing `<g id="AF..">` before
+    sub-panel card `<rect>`s, hiding icons or veiling them in 90% white fog!).
+
+    Moves each buried `<image>` immediately after the last enclosing filled `<rect>` (staying BELOW
+    subsequent `<text>` titles, badges, and arrows so overlays remain crisp on top!).
+    """
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, huge_tree=True)
+        root = etree.fromstring(svg_code.encode("utf-8"), parser=parser)
+    except Exception:
+        return svg_code, 0
+
+    css_rules = _parse_css_rules(root)
+    doc_nodes = list(root.iter())
+    doc_index = {el: idx for idx, el in enumerate(doc_nodes)}
+
+    # Collect all filled non-def `<rect>` background cards with their root bbox and document order
+    cards: list[tuple[int, etree._Element, float, float, float, float]] = []
+    for r in root.xpath(".//*[local-name()='rect']"):
+        if _is_inside_non_rendered_def(r):
+            continue
+        fill = (_resolve_style_prop(r, "fill", css_rules) or "").strip().lower()
+        if fill in ("none", "transparent"):
+            continue
+        fill_op = _parse_float(_resolve_style_prop(r, "fill-opacity", css_rules), 1.0)
+        op = _parse_float(_resolve_style_prop(r, "opacity", css_rules), 1.0)
+        if (fill_op is not None and fill_op <= 0.08) or (op is not None and op <= 0.08):
+            continue
+        rw = _parse_float(r.get("width"), 0.0) or 0.0
+        rh = _parse_float(r.get("height"), 0.0) or 0.0
+        if rw < 40 or rh < 30:
+            continue
+        rx = _parse_float(r.get("x"), 0.0) or 0.0
+        ry = _parse_float(r.get("y"), 0.0) or 0.0
+        dx, dy = _cumulative_translate(r)
+        cards.append((doc_index[r], r, rx + dx, ry + dy, rw, rh))
+
+    moved = 0
+    for im in list(root.xpath(".//*[local-name()='image']")):
+        if _is_inside_non_rendered_def(im):
+            continue
+        iw = _parse_float(im.get("width"), 0.0) or 0.0
+        ih = _parse_float(im.get("height"), 0.0) or 0.0
+        if iw <= 4 or ih <= 4:
+            continue
+        ix = _parse_float(im.get("x"), 0.0) or 0.0
+        iy = _parse_float(im.get("y"), 0.0) or 0.0
+        dx, dy = _cumulative_translate(im)
+        ax, ay = ix + dx, iy + dy
+        im_area = iw * ih
+        im_idx = doc_index.get(im, -1)
+
+        # Find the LAST later-painted filled card `<rect>` that substantially covers this `<image>`
+        covering_card: etree._Element | None = None
+        covering_idx = -1
+        for c_idx, c_el, cx, cy, cw, ch in cards:
+            if c_idx <= im_idx:
+                continue
+            # Only treat rects at least nearly as large as the image as enclosing background cards
+            # (never move an image above a small badge/pill intentionally placed on top of it!)
+            if cw * ch < im_area * 0.90:
+                continue
+            ox = min(ax + iw, cx + cw) - max(ax, cx)
+            oy = min(ay + ih, cy + ch) - max(ay, cy)
+            if ox > 0 and oy > 0 and (ox * oy) / im_area >= 0.65:
+                if c_idx > covering_idx:
+                    covering_idx = c_idx
+                    covering_card = c_el
+
+        if covering_card is not None:
+            card_parent = covering_card.getparent()
+            im_parent = im.getparent()
+            if card_parent is not None and im_parent is not None:
+                # Re-base `<image>` coordinates if moving across groups with different translates
+                p_dx, p_dy = _cumulative_translate(card_parent)
+                if abs(p_dx - dx) > 0.01 or abs(p_dy - dy) > 0.01:
+                    im.set("x", f"{ax - p_dx:.1f}")
+                    im.set("y", f"{ay - p_dy:.1f}")
+                im_parent.remove(im)
+                insert_pos = card_parent.index(covering_card) + 1
+                card_parent.insert(insert_pos, im)
+                moved += 1
+
+    if moved:
+        return etree.tostring(root, encoding="unicode"), moved
+    return svg_code, 0
+
+
+def remove_ghost_text_over_opaque_icons(svg_code: str) -> tuple[str, int]:
+    """Remove duplicate SVG `<text>` labels whose anchor sits strictly inside an opaque `figure.png` crop
+    (`<image id="icon_AF.." clip-path="url(#clip_AF..)">`), which ALREADY contains the exact original pixels
+    and would otherwise render ugly double-vision ghost text on top of the embedded photo/panel.
+    """
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, huge_tree=True)
+        root = etree.fromstring(svg_code.encode("utf-8"), parser=parser)
+    except Exception:
+        return svg_code, 0
+
+    opaque_imgs: list[tuple[float, float, float, float]] = []
+    for im in root.xpath(".//*[local-name()='image']"):
+        if _is_inside_non_rendered_def(im):
+            continue
+        iid = im.get("id") or ""
+        cp = im.get("clip-path") or ""
+        if not (iid.startswith("icon_AF") and "clip_AF" in cp):
+            continue
+        iw = _parse_float(im.get("width"), 0.0) or 0.0
+        ih = _parse_float(im.get("height"), 0.0) or 0.0
+        if iw < 40 or ih < 30:
+            continue
+        ix = _parse_float(im.get("x"), 0.0) or 0.0
+        iy = _parse_float(im.get("y"), 0.0) or 0.0
+        dx, dy = _cumulative_translate(im)
+        opaque_imgs.append((ix + dx, iy + dy, iw, ih))
+
+    if not opaque_imgs:
+        return svg_code, 0
+
+    removed = 0
+    for t_el in list(root.xpath(".//*[local-name()='text']")):
+        if _is_inside_non_rendered_def(t_el):
+            continue
+        tx = _parse_float(t_el.get("x"))
+        ty = _parse_float(t_el.get("y"))
+        if tx is None or ty is None:
+            continue
+        dx, dy = _cumulative_translate(t_el)
+        ax, ay = tx + dx, ty + dy
+        for ix, iy, iw, ih in opaque_imgs:
+            if (ix + 3.0) <= ax <= (ix + iw - 3.0) and (iy + 3.0) <= ay <= (iy + ih - 3.0):
+                parent = t_el.getparent()
+                if parent is not None:
+                    parent.remove(t_el)
+                    removed += 1
+                break
+
+    if removed:
+        return etree.tostring(root, encoding="unicode"), removed
+    return svg_code, 0
+
+
 def postprocess_svg_deterministic(svg_code: str) -> tuple[str, dict[str, int]]:
-    """Run all deterministic 0.05s SVG geometry, marker, math-font, and text-fit repairs cleanly."""
+    """Run all deterministic 0.05s SVG geometry, z-order, ghost-text, marker, math-font, and text-fit repairs cleanly."""
     s = sanitize_svg_numeric_typos(svg_code)
+    s, n_z = fix_buried_images_z_order(s)
+    s, n_gt = remove_ghost_text_over_opaque_icons(s)
     s, n_arr = fix_collapsed_arrow_paths(s)
     s, n_mk = fix_oversized_markers(s)
     s, n_mf = fix_math_font_fallbacks(s)
     s, n_txt = autofit_text_in_rects(s)
     return s, {
+        "images_raised": n_z,
+        "ghost_texts_removed": n_gt,
         "arrows_fixed": n_arr,
         "markers_fixed": n_mk,
         "math_fonts_fixed": n_mf,
